@@ -1,0 +1,92 @@
+name: Request JIT AWS Privilege Elevation
+
+on:
+  workflow_dispatch:
+    inputs:
+      requester_arn:
+        description: "IAM User, IAM Role, or STS Assumed-Role ARN requesting temporary elevation"
+        required: true
+        type: string
+      target_role:
+        description: "Target ZSP Role ARN to assume"
+        required: true
+        default: "arn:aws:iam::<ACCOUNT_ID>:role/zsp-jit-elevated-role"
+        type: string
+      duration_minutes:
+        description: "Requested duration in minutes (Max: 60)"
+        required: true
+        default: "30"
+        type: string
+      ticket_id:
+        description: "Change / Incident Ticket ID (e.g., INC-4092)"
+        required: true
+        type: string
+      justification:
+        description: "Operational justification for elevated access"
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  elevate-access:
+    name: Peer-Approved JIT Elevation
+    runs-on: ubuntu-latest
+    environment: jit-approvals
+    steps:
+      - name: Validate Duration Cap
+        run: |
+          if [ "${{ inputs.duration_minutes }}" -gt 60 ] || [ "${{ inputs.duration_minutes }}" -lt 1 ]; then
+            echo "ERROR: duration_minutes must be between 1 and 60."
+            exit 1
+          fi
+
+      - name: Assume Least-Privilege JIT Trigger Role via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/zsp-github-jit-trigger-role
+          aws-region: us-east-2
+
+      - name: Invoke JIT Elevate Lambda
+        env:
+          REQUESTER_ACTOR: ${{ github.actor }}
+          REQUESTER_ARN: ${{ inputs.requester_arn }}
+          TARGET_ROLE: ${{ inputs.target_role }}
+          DURATION_MINUTES: ${{ inputs.duration_minutes }}
+          TICKET_ID: ${{ inputs.ticket_id }}
+          JUSTIFICATION: ${{ inputs.justification }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg req_actor "$REQUESTER_ACTOR" \
+            --arg req_arn "$REQUESTER_ARN" \
+            --arg target "$TARGET_ROLE" \
+            --argjson dur "$DURATION_MINUTES" \
+            --arg ticket "$TICKET_ID" \
+            --arg just "$JUSTIFICATION" \
+            --arg run_id "$RUN_ID" \
+            '{
+              requester_github_actor: $req_actor,
+              requester_arn: $req_arn,
+              target_role_arn: $target,
+              duration_minutes: $dur,
+              ticket_id: $ticket,
+              justification: $just,
+              github_run_id: $run_id
+            }')
+
+          aws lambda invoke \
+            --region us-east-2 \
+            --function-name zsp-jit-elevate \
+            --cli-binary-format raw-in-base64-out \
+            --payload "$PAYLOAD" \
+            response.json
+
+          cat response.json
+          STATUS_CODE=$(jq -r '.statusCode // 200' response.json)
+          if [ "$STATUS_CODE" -ge 400 ]; then
+            echo "JIT Elevation rejected by control plane."
+            exit 1
+          fi

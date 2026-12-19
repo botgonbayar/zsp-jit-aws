@@ -1,0 +1,45 @@
+// Microsoft Sentinel Analytic Rule (KQL)
+// Title: Unauthorized or Out-of-Window AssumeRole on AWS ZSP JIT Elevated Role
+// Severity: High
+// MITRE ATT&CK: T1078.004 (Valid Accounts: Cloud Accounts), T1548 (Abuse Elevation Control Mechanism)
+//
+// Correlates AWSCloudTrail AssumeRole events targeting zsp-jit-elevated-role against
+// structured JSON grant logs emitted by the zsp-jit-elevate Lambda (/aws/lambda/zsp-jit-elevate).
+
+let lookback = 24h;
+let targetRoleSuffix = ":role/zsp-jit-elevated-role";
+
+let approvedGrants =
+    ZspJitLambdaLogs_CL
+    | where TimeGenerated >= ago(lookback)
+    | where event_type_s == "JIT_ELEVATION_GRANTED" and decision_s == "APPROVED"
+    | project
+        RequestId = request_id_s,
+        RequesterArn = requester_arn_s,
+        ApproverId = approver_id_s,
+        TicketId = ticket_id_s,
+        GrantedAt = todatetime(timestamp_utc_s),
+        ExpiresAt = todatetime(expires_at_utc_s);
+
+AWSCloudTrail
+| where TimeGenerated >= ago(lookback)
+| where EventSource == "sts.amazonaws.com" and EventName == "AssumeRole"
+| extend RequestedRoleArn = tostring(parse_json(RequestParameters).roleArn)
+| where RequestedRoleArn endswith targetRoleSuffix
+| extend CallerArn = tostring(UserIdentityArn)
+| join kind=leftouter (approvedGrants) on $left.CallerArn == $right.RequesterArn
+| where isempty(RequestId) or TimeGenerated < GrantedAt or TimeGenerated > ExpiresAt
+| project
+    TimeGenerated,
+    CallerArn,
+    RequestedRoleArn,
+    SourceIpAddress,
+    MatchedRequestId = RequestId,
+    TicketId,
+    GrantedAt,
+    ExpiresAt,
+    AlertReason = iff(
+        isempty(RequestId),
+        "AssumeRole occurred without a matching APPROVED JIT grant",
+        "AssumeRole occurred outside the approved [GrantedAt, ExpiresAt] window"
+    )

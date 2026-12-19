@@ -1,0 +1,24 @@
+# Terraform local state & working directories (NEVER commit state to public repo)
+**/.terraform/
+**/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Lambda build zips
+terraform/.build/
+
+# Test & CLI invocation outputs
+*.json
+!package.json
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
