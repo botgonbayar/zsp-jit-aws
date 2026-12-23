@@ -5,6 +5,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import boto3
+from botocore.exceptions import ClientError
+
+import approval
 
 iam = boto3.client("iam")
 dynamodb = boto3.client("dynamodb")
@@ -80,42 +83,41 @@ def build_trust_statement(raw_arn):
 
 def lambda_handler(event, context):
     request_id = f"jit-{uuid.uuid4().hex[:12]}"
-    requester_actor = str(event.get("requester_github_actor", "")).strip()
-    approver_actor = str(event.get("approver_github_actor", "")).strip()
-    requester_arn = str(event.get("requester_arn", "")).strip()
-    ticket_id = str(event.get("ticket_id", "")).strip()
-    justification = str(event.get("justification", "")).strip()
-    github_run_id = str(event.get("github_run_id", "direct-invocation")).strip()
+    if not isinstance(event, dict):
+        event = {}
 
-    try:
-        duration_minutes = int(event.get("duration_minutes", 0))
-    except (TypeError, ValueError):
-        duration_minutes = 0
+    def field(key):
+        value = event.get(key)
+        return value.strip() if isinstance(value, str) else ""
 
-    # Defense-in-Depth Layer 2: Separation of Duties (SoD) check
-    if requester_actor and approver_actor and requester_actor.lower() == approver_actor.lower():
+    requester_actor = field("requester_github_actor")
+    approver_actor = field("approver_github_actor")
+    requester_arn = field("requester_arn")
+    ticket_id = field("ticket_id")
+    justification = field("justification")
+    github_run_id = field("github_run_id")
+    duration_minutes = event.get("duration_minutes")
+
+    def deny_approval(reason):
         emit_log(
-            "JIT_ELEVATION_REQUEST",
-            request_id,
-            requester_arn,
-            approver_actor,
-            ticket_id,
-            "DENIED_SOD",
-            reason="Requester and approver must be distinct identities.",
+            "JIT_ELEVATION_REQUEST", request_id, requester_arn, "unverified",
+            ticket_id, "DENIED_SOD", reason=reason, github_run_id=github_run_id,
         )
-        return {
-            "statusCode": 403,
-            "body": json.dumps(
-                {"error": "DENIED_SOD: Requester and approver must be distinct identities."}
-            ),
-        }
+        return {"statusCode": 403, "body": json.dumps({"error": f"DENIED_SOD: {reason}"})}
+
+    if not requester_actor or not approver_actor:
+        return deny_approval("Both GitHub identities are required.")
+    if requester_actor.casefold() == approver_actor.casefold():
+        return deny_approval("Requester and approver must be distinct identities.")
+    if event.get("target_role_arn", TARGET_ROLE_ARN) != TARGET_ROLE_ARN:
+        return deny_approval("The request must be for the configured JIT role.")
 
     if not requester_arn or not ticket_id or not justification:
         emit_log(
             "JIT_ELEVATION_REQUEST",
             request_id,
             requester_arn,
-            approver_actor or "unverified",
+            "unverified",
             ticket_id,
             "DENIED_INVALID_INPUT",
         )
@@ -126,12 +128,12 @@ def lambda_handler(event, context):
             ),
         }
 
-    if duration_minutes < 1 or duration_minutes > MAX_DURATION_MINUTES:
+    if type(duration_minutes) is not int or not 1 <= duration_minutes <= MAX_DURATION_MINUTES:
         emit_log(
             "JIT_ELEVATION_REQUEST",
             request_id,
             requester_arn,
-            approver_actor or "unverified",
+            "unverified",
             ticket_id,
             "DENIED_DURATION_CAP",
             requested_minutes=duration_minutes,
@@ -149,7 +151,7 @@ def lambda_handler(event, context):
             "JIT_ELEVATION_REQUEST",
             request_id,
             requester_arn,
-            approver_actor or "unverified",
+            "unverified",
             ticket_id,
             "DENIED_INVALID_ARN",
         )
@@ -160,50 +162,64 @@ def lambda_handler(event, context):
             ),
         }
 
+    # Caller-supplied names alone are never proof of an approval.
+    try:
+        actor, peer = approval.verified_peer(event)
+    except approval.ApprovalError as exc:
+        return deny_approval(str(exc))
+    except (KeyError, TypeError, AttributeError):
+        return deny_approval("Incomplete request or GitHub approval data.")
+    if peer["login"] != approver_actor:
+        return deny_approval("Approver does not match GitHub's review.")
+
+    # A single conditional write reserves the run before changing IAM. Concurrent
+    # invocations and retries cannot extend a grant or reopen a revoked one.
+    request_id = f"jit-gh-{github_run_id}"
+    approver_id = peer["login"]
     now = datetime.now(timezone.utc)
     expires_dt = now + timedelta(minutes=duration_minutes)
-    granted_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     expires_iso = expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     expires_epoch = int(expires_dt.timestamp())
     schedule_at = expires_dt.strftime("%Y-%m-%dT%H:%M:%S")
     schedule_name = f"revoke-{request_id}"
-    approver_id = approver_actor or "github-environment-approved"
 
     target_role_name = TARGET_ROLE_ARN.split("/")[-1]
 
-    # 1. Dynamically open the target role trust policy exclusively for the requester
     trust_policy = {
         "Version": "2012-10-17",
         "Statement": [trust_statement],
     }
 
-    iam.update_assume_role_policy(
-        RoleName=target_role_name,
-        PolicyDocument=json.dumps(trust_policy),
-    )
+    try:
+        dynamodb.put_item(
+            TableName=DDB_TABLE_NAME,
+            ConditionExpression="attribute_not_exists(request_id)",
+            Item={
+                "request_id": {"S": request_id},
+                "status": {"S": "PENDING"},
+                "expires_at": {"N": str(expires_epoch)},
+                "expires_at_utc": {"S": expires_iso},
+                "requester_arn": {"S": requester_arn},
+                "trust_principal_arn": {"S": trust_principal_label},
+                "requester_github_actor": {"S": actor["login"]},
+                "requester_github_id": {"N": str(actor["id"])},
+                "approver_id": {"S": approver_id},
+                "approver_github_id": {"N": str(peer["id"])},
+                "ticket_id": {"S": ticket_id},
+                "justification": {"S": justification},
+                "schedule_name": {"S": schedule_name},
+                "github_run_id": {"S": github_run_id},
+                "github_repository": {"S": os.environ["GITHUB_REPOSITORY"]},
+                "request_digest": {"S": approval.request_digest(event)},
+                "target_role_arn": {"S": TARGET_ROLE_ARN},
+            },
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return deny_approval("This GitHub run has already been used.")
+        raise
 
-    # 2. Record the active grant in the DynamoDB audit ledger
-    dynamodb.put_item(
-        TableName=DDB_TABLE_NAME,
-        Item={
-            "request_id": {"S": request_id},
-            "status": {"S": "ACTIVE"},
-            "expires_at": {"N": str(expires_epoch)},
-            "granted_at": {"S": granted_iso},
-            "expires_at_utc": {"S": expires_iso},
-            "requester_arn": {"S": requester_arn},
-            "trust_principal_arn": {"S": trust_principal_label},
-            "requester_github_actor": {"S": requester_actor or "unknown"},
-            "approver_id": {"S": approver_id},
-            "ticket_id": {"S": ticket_id},
-            "justification": {"S": justification},
-            "schedule_name": {"S": schedule_name},
-            "github_run_id": {"S": github_run_id},
-            "target_role_arn": {"S": TARGET_ROLE_ARN},
-        },
-    )
-
-    # 3. Schedule automatic one-time revocation via EventBridge Scheduler
+    # Install the scheduled revocation before opening trust.
     scheduler.create_schedule(
         Name=schedule_name,
         GroupName=SCHEDULE_GROUP_NAME,
@@ -223,6 +239,25 @@ def lambda_handler(event, context):
         },
     )
 
+    # ACTIVE authorizations must be visible to the sweeper before IAM opens.
+    granted_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    dynamodb.update_item(
+        TableName=DDB_TABLE_NAME,
+        Key={"request_id": {"S": request_id}},
+        UpdateExpression="SET #s = :active, granted_at = :now",
+        ConditionExpression="#s = :pending",
+        ExpressionAttributeNames={"#s": "status"},
+        ExpressionAttributeValues={
+            ":active": {"S": "ACTIVE"},
+            ":pending": {"S": "PENDING"},
+            ":now": {"S": granted_iso},
+        },
+    )
+
+    iam.update_assume_role_policy(
+        RoleName=target_role_name,
+        PolicyDocument=json.dumps(trust_policy),
+    )
     emit_log(
         "JIT_ELEVATION_GRANTED",
         request_id,
@@ -230,6 +265,8 @@ def lambda_handler(event, context):
         approver_id,
         ticket_id,
         "APPROVED",
+        github_run_id=github_run_id,
+        requester_github_actor=actor["login"],
         target_role_arn=TARGET_ROLE_ARN,
         expires_at_utc=expires_iso,
         schedule_name=schedule_name,

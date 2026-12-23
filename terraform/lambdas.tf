@@ -230,6 +230,7 @@ resource "aws_lambda_function" "jit_elevate" {
   environment {
     variables = {
       TARGET_ROLE_ARN      = aws_iam_role.jit_target_role.arn
+      GITHUB_REPOSITORY    = "${var.github_org}/${var.github_repo}"
       DDB_TABLE_NAME       = aws_dynamodb_table.jit_audit_ledger.name
       REVOKE_LAMBDA_ARN    = aws_lambda_function.jit_revoke.arn
       SCHEDULER_ROLE_ARN   = aws_iam_role.scheduler_exec_role.arn

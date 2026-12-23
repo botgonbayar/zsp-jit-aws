@@ -1,16 +1,50 @@
 # AWS Zero-Standing-Privileges (ZSP) Just-in-Time Access Engine (v2)
 
-A serverless, 100% Infrastructure-as-Code **Just-in-Time (JIT) Privileged Access Management (PAM)** engine on AWS that eliminates standing administrative access (`0 hrs/day` standing privilege), enforces dual-layer Separation of Duties (SoD), blocks privilege-boundary tampering at runtime, and actively kills in-flight STS sessions on expiration.
+A serverless **Just-in-Time (JIT) Privileged Access Management (PAM)** engine on AWS. A peer approves temporary access to one role. A permissions boundary limits what the role can do, and automatic revocation invalidates existing sessions.
 
-Deployed and verified live in `us-east-2` across **32 Terraform-managed resources** at a **\$0.00/month** lab footprint.
+The original `us-east-2` lab used **32 Terraform-managed resources**. Its live results below predate the GitHub approval checks in this revision. The new checks have been tested offline.
 
-![Security Posture & Telemetry Scorecard](docs/images/zsp_v1_vs_v2_scorecard.png)
+![Security Posture & Telemetry Scorecard](docs/images/zsp_scorecard.jpg)
 
 ---
+
+## Peer approval
+
+**New requests are blocked until a reviewer is configured.** The workflow checks the environment before requesting AWS credentials. The Lambda independently reads the [environment rules](https://docs.github.com/en/rest/deployments/environments#get-an-environment), [workflow run and review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run), and [job list](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run) from GitHub. Missing evidence, ambiguous reviews and GitHub API errors all deny access.
+
+### Enable requests
+
+1. Deploy the updated Lambda and its Terraform configuration before enabling the workflow. The Lambda uses `GITHUB_REPOSITORY` from Terraform and reads public GitHub metadata over HTTPS. A private repository or [API rate limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api) will block these checks.
+2. In **Settings → Environments**, [configure](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) `jit-approvals`. Add a trusted individual under **Required reviewers** and enable **Prevent self-review**. A team alone is insufficient because this lab checks individual GitHub user IDs. Disable administrator bypass and restrict deployments to the `main` branch.
+3. Set the `AWS_ACCOUNT_ID` variable on **that environment** for the OIDC trigger role. A repository-wide variable of the same name also enables the separate Terraform deployment workflow.
+4. Start a fresh **Request JIT AWS Privilege Elevation** run on `main`. The target is always the configured `zsp-jit-elevated-role`. The workflow reads the approver from GitHub. Re-running a previous dispatch cannot grant access.
+
+### Check a request before approving
+
+The gated job name contains a SHA-256 digest of the request. Review the private ticket, confirm the AWS principal belongs to the requester, and compare the job name with the output of the command below. Use the run ID from the Actions URL, the original GitHub login and the exact request values. Keep the run ID as a string and the duration as an integer. Use a private file outside the checkout.
+
+```json
+{
+  "github_run_id": "12345",
+  "requester_github_actor": "alice",
+  "requester_arn": "arn:aws:iam::111122223333:user/alice",
+  "duration_minutes": 15,
+  "ticket_id": "INC-200",
+  "justification": "Emergency read-only triage"
+}
+```
+
+```bash
+python3 src/jit_elevate/approval.py digest < /path/to/private-request.json
+```
+
+Approve only if the entire `JIT …` name matches. The workflow trims surrounding whitespace from the ARN, ticket and justification. The ledger reserves each run once with a [conditional write](https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_PutItem.html). If a request fails after reservation, inspect the ledger and scheduled revocation before starting a new request. An `ACTIVE` authorization makes the grant eligible for cleanup. The Lambda emits `JIT_ELEVATION_GRANTED` only after IAM accepts the trust change.
 
 ## Architecture & Lifecycle Flow
 
 Every privileged elevation requires a distinct peer approver, is capped to a maximum 60-minute TTL, is logged to a DynamoDB audit ledger, and is revoked automatically by a one-time EventBridge schedule—with a 15-minute fail-safe sweeper reconciling any missed revocations.
+
+![AWS ZSP JIT Control Plane Architecture](docs/images/zsp_control_plane.jpg)
 
 ```mermaid
 sequenceDiagram
@@ -26,12 +60,15 @@ sequenceDiagram
     participant Swp as Lambda: zsp-jit-sweeper
 
     Req->>GH: Request JIT Elevation (ticket_id, duration <= 60m)
+    GH->>GH: Check required reviewers and compute request digest
     App->>GH: Approve Deployment Gate (Layer 1 SoD)
+    GH->>GH: Verify reviewer and request before requesting AWS credentials
     GH->>Elev: Invoke via OIDC Role (0 static AWS keys)
-    Elev->>Elev: Verify requester_id != approver_id (Layer 2 SoD)
-    Elev->>IAM: UpdateAssumeRolePolicy (Account Root + ArnLike PrincipalArn)
-    Elev->>DDB: PutItem (status = ACTIVE, expires_at)
+    Elev->>GH: Verify environment, run, peer and request digest (Layer 2 SoD)
+    Elev->>DDB: Reserve run once (PENDING)
     Elev->>EB: CreateSchedule (at(expires_at) -> zsp-jit-revoke)
+    Elev->>DDB: Mark authorization ACTIVE for the sweeper
+    Elev->>IAM: Open trust for the approved principal
     Req->>IAM: sts:AssumeRole (Permission Boundary attached)
     Note over Req,IAM: Boundary explicitly denies IAM/CloudTrail/DynamoDB tampering
     EB->>Rev: Trigger at TTL Expiration
@@ -50,7 +87,7 @@ sequenceDiagram
 
 | Threat Scenario | Control Implemented | Verification Method & Live Result |
 | :--- | :--- | :--- |
-| **Self-Approval / Insider Abuse** | Dual-layer SoD: GitHub Environment approval gate + hard-coded Lambda check (`requester_id == approver_id`) | Live invocation with matching requester/approver returned **HTTP 403** (`DENIED_SOD`) |
+| **Self-Approval / Insider Abuse** | GitHub requires a peer. Lambda verifies distinct user IDs, the active run and its request digest. | Historical self-approval test returned **403** (`DENIED_SOD`). Offline tests also cover missing reviewers, forged identities, changed requests, API failure and replay. |
 | **Permission Boundary Removal / Persistence** | Managed IAM Permissions Boundary (`ZSP-Permission-Boundary`) explicitly denying `iam:*`, `cloudtrail:StopLogging`, `dynamodb:DeleteTable` | `aws iam simulate-principal-policy` returned **`explicitDeny` (5/5)** + live `iam:DeleteRolePermissionsBoundary` from elevated STS session blocked with **`AccessDenied`** |
 | **Long-Lived Session Abuse After Revocation** | `zsp-jit-revoke` locks trust policy to `Deny` **and** attaches inline `AWSRevokeOlderSessions` using `aws:TokenIssueTime` | Replaying a previously valid STS token post-revocation failed with **`UnauthorizedOperation` (explicit deny)**; fresh `sts:AssumeRole` failed with **`AccessDenied`** |
 | **Missed / Orphaned Expiration Schedule** | Auto-deletion of one-time schedule on revocation + 15-minute `zsp-jit-sweeper` querying DynamoDB GSI `status-expires_at-index` | Synthetic expired `ACTIVE` record swept and transitioned to **`REVOKED` (`FAILSAFE_SWEEPER`) in `384.06 ms`**; `list-schedules` returned `[]` |
@@ -61,7 +98,7 @@ sequenceDiagram
 
 ## Live Proof-of-Execution (Redacted)
 
-All verification tests were executed against the live `us-east-2` deployment on `2026-12-18` (AWS Account ID redacted to `<AWS_ACCOUNT_ID>`).
+These results come from the original `us-east-2` deployment on `2026-12-18` (AWS Account ID redacted to `<AWS_ACCOUNT_ID>`).
 
 ### 1. Dual-Layer Separation of Duties (SoD) Guardrail
 ```text
@@ -118,10 +155,12 @@ is not authorized to perform: ec2:DescribeRegions with an explicit deny in an id
 ```
 Measured Lambda telemetry (`zsp-jit-revoke`): **`527.23 ms`** duration, **`95 MB / 256 MB`** max memory.
 
-### 5. Automated Unit Tests (`unittest`)
+## Offline verification
+
+Use Python 3.12. Tests simulate GitHub and AWS, including a full dispatch through the approval checks and the elevation handler.
+
 ```bash
 python3 -m unittest discover -s tests -v
-# Ran 5 tests in 0.006s — OK
 ```
 
 ---
@@ -161,17 +200,19 @@ zsp-jit-aws/
 │   ├── monitoring.tf                     # CloudWatch Log Groups, SNS security alert topic, alarms
 │   └── outputs.tf                        # Resource ARNs and names
 ├── src/
+│   ├── jit_elevate/approval.py           # GitHub approval checks and offline request digest
 │   ├── jit_elevate/handler.py            # SoD enforcement, path-safe trust policy, DDB + Scheduler
 │   ├── jit_revoke/handler.py             # Trust re-lock, AWSRevokeOlderSessions, schedule cleanup
 │   └── jit_sweeper/handler.py            # 15-minute fail-safe GSI reconciliation loop
 ├── tests/
 │   ├── verify_boundaries.sh              # Live AWS proof-of-execution suite (SoD, Boundary, Sweeper, CloudTrail)
-│   └── test_handlers.py                  # Offline unittest suite (5 tests)
+│   └── test_handlers.py                  # Offline workflow and Lambda tests
 ├── detections/
 │   └── sentinel_unauthorized_assumerole.kql  # Microsoft Sentinel ITDR KQL rule
 └── docs/images/
+    ├── zsp_control_plane.jpg
     ├── zsp_lifecycle_timeline.png
-    └── zsp_v1_vs_v2_scorecard.png
+    └── zsp_scorecard.jpg
 ```
 
 ---

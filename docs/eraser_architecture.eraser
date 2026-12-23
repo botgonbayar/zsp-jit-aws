@@ -1,0 +1,43 @@
+// Paste into Eraser.io -> New Diagram -> Cloud Architecture (Diagram-as-Code)
+// Uses official AWS icons + GitHub + Microsoft Sentinel detection loop
+
+title AWS Zero-Standing-Privileges (ZSP) JIT Access Engine (us-east-2)
+direction right
+
+Human & CI/CD Gate [color: blue, icon: github] {
+  Requester [icon: user, label: "Engineer\n(0 hrs standing admin)"]
+  Approver [icon: user-check, label: "Peer Approver\n(GitHub Env · SoD L1)"]
+  OIDC [icon: github, label: "GitHub Actions OIDC\n(0 static AWS keys)"]
+}
+
+AWS Control Plane (us-east-2) [color: orange, icon: aws] {
+  Elevate [icon: aws-lambda, label: "zsp-jit-elevate\nSoD L2 (403) · Path-Safe ArnLike"]
+  Ledger [icon: aws-dynamodb, label: "zsp_jit_audit_ledger\n1/1 RCU/WCU · GSI"]
+  Scheduler [icon: aws-eventbridge, label: "EventBridge Scheduler\nOne-time at(expires_at)"]
+  Revoke [icon: aws-lambda, label: "zsp-jit-revoke\n527 ms · AWSRevokeOlderSessions"]
+  Sweeper [icon: aws-lambda, label: "zsp-jit-sweeper\n15-min Fail-Safe (384 ms)"]
+
+  Elevated Role [icon: aws-iam, color: red] {
+    TargetRole [icon: aws-iam, label: "zsp-jit-elevated-role\nDefault Trust: Deny All"]
+    Boundary [icon: shield, label: "ZSP-Permission-Boundary\nExplicit Deny iam:*, cloudtrail:*"]
+  }
+}
+
+SIEM & Audit [color: teal, icon: shield] {
+  CloudTrail [icon: aws-cloudtrail, label: "CloudTrail IAM\n(us-east-1 global)"]
+  Sentinel [icon: azure-sentinel, label: "Microsoft Sentinel\nUnauthorized AssumeRole KQL"]
+}
+
+Requester > Approver: Ticket + TTL (<= 60m)
+Approver > OIDC: Approve deployment
+OIDC > Elevate: OIDC AssumeRole
+Elevate > TargetRole: UpdateAssumeRolePolicy (root + ArnLike)
+Elevate > Ledger: PutItem (ACTIVE)
+Elevate > Scheduler: CreateSchedule
+Scheduler > Revoke: Trigger at expiration
+Revoke > TargetRole: Lock Trust + Kill Live STS Tokens
+Revoke > Ledger: UpdateItem (REVOKED)
+Sweeper > Ledger: Query expired ACTIVE (GSI)
+Sweeper > Revoke: Fail-safe invoke
+TargetRole > CloudTrail: Audit events
+CloudTrail > Sentinel: Out-of-band AssumeRole alert

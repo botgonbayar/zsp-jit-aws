@@ -4,21 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       requester_arn:
-        description: "IAM User, IAM Role, or STS Assumed-Role ARN requesting temporary elevation"
+        description: "IAM user, role, or STS assumed-role ARN requesting zsp-jit-elevated-role"
         required: true
-        type: string
-      target_role:
-        description: "Target ZSP Role ARN to assume"
-        required: true
-        default: "arn:aws:iam::<ACCOUNT_ID>:role/zsp-jit-elevated-role"
         type: string
       duration_minutes:
-        description: "Requested duration in minutes (Max: 60)"
+        description: "Requested duration in minutes (1–60)"
         required: true
         default: "30"
         type: string
       ticket_id:
-        description: "Change / Incident Ticket ID (e.g., INC-4092)"
+        description: "Change or incident ticket ID"
         required: true
         type: string
       justification:
@@ -27,66 +22,65 @@ on:
         type: string
 
 permissions:
-  id-token: write
+  actions: read
   contents: read
 
 jobs:
+  prepare:
+    name: Check reviewer configuration and bind the request
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.request.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 src/jit_elevate/approval.py prepare
+          echo 'Before approving, check the private ticket against the JIT job name. See the README section on peer approval.' >> "$GITHUB_STEP_SUMMARY"
+
   elevate-access:
-    name: Peer-Approved JIT Elevation
+    needs: prepare
+    # GitHub records this name before the reviewer releases the job.
+    name: JIT ${{ needs.prepare.outputs.digest }}
     runs-on: ubuntu-latest
     environment: jit-approvals
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     steps:
-      - name: Validate Duration Cap
-        run: |
-          if [ "${{ inputs.duration_minutes }}" -gt 60 ] || [ "${{ inputs.duration_minutes }}" -lt 1 ]; then
-            echo "ERROR: duration_minutes must be between 1 and 60."
-            exit 1
-          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the approving reviewer and the request with GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 src/jit_elevate/approval.py verify > "$RUNNER_TEMP/request.json"
 
-      - name: Assume Least-Privilege JIT Trigger Role via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Assume the JIT trigger role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: arn:aws:iam::${{ vars.AWS_ACCOUNT_ID }}:role/zsp-github-jit-trigger-role
           aws-region: us-east-2
 
-      - name: Invoke JIT Elevate Lambda
-        env:
-          REQUESTER_ACTOR: ${{ github.actor }}
-          REQUESTER_ARN: ${{ inputs.requester_arn }}
-          TARGET_ROLE: ${{ inputs.target_role }}
-          DURATION_MINUTES: ${{ inputs.duration_minutes }}
-          TICKET_ID: ${{ inputs.ticket_id }}
-          JUSTIFICATION: ${{ inputs.justification }}
-          RUN_ID: ${{ github.run_id }}
+      - name: Request elevation and require an explicit grant
+        shell: bash
         run: |
-          PAYLOAD=$(jq -n \
-            --arg req_actor "$REQUESTER_ACTOR" \
-            --arg req_arn "$REQUESTER_ARN" \
-            --arg target "$TARGET_ROLE" \
-            --argjson dur "$DURATION_MINUTES" \
-            --arg ticket "$TICKET_ID" \
-            --arg just "$JUSTIFICATION" \
-            --arg run_id "$RUN_ID" \
-            '{
-              requester_github_actor: $req_actor,
-              requester_arn: $req_arn,
-              target_role_arn: $target,
-              duration_minutes: $dur,
-              ticket_id: $ticket,
-              justification: $just,
-              github_run_id: $run_id
-            }')
-
+          set -euo pipefail
           aws lambda invoke \
             --region us-east-2 \
             --function-name zsp-jit-elevate \
-            --cli-binary-format raw-in-base64-out \
-            --payload "$PAYLOAD" \
-            response.json
+            --payload "fileb://$RUNNER_TEMP/request.json" \
+            --output json "$RUNNER_TEMP/response.json" > "$RUNNER_TEMP/invoke.json"
 
-          cat response.json
-          STATUS_CODE=$(jq -r '.statusCode // 200' response.json)
-          if [ "$STATUS_CODE" -ge 400 ]; then
-            echo "JIT Elevation rejected by control plane."
+          if ! jq -e '.StatusCode == 200 and (has("FunctionError") | not)' "$RUNNER_TEMP/invoke.json" > /dev/null ||
+             ! jq -e '.statusCode == 200 and (.body | fromjson | .status == "ACTIVE")' "$RUNNER_TEMP/response.json" > /dev/null; then
+            echo "::error::The elevation Lambda did not confirm an active grant. Check its logs for this run."
             exit 1
           fi
+          echo "JIT elevation granted for this run."
